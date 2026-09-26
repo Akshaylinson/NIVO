@@ -14,7 +14,7 @@ from backend.app.ai.agent import AIAgent
 from backend.app.biosignal.ingestion import normalize_packet
 from simulator.mock_hardware_streamer import MockHardwareStreamer
 app=FastAPI(title="NIVO",version="0.1.0"); app.add_middleware(CORSMiddleware,allow_origins=["http://localhost:5173"],allow_methods=["*"],allow_headers=["*"])
-sessions=SessionManager(); processor=SignalProcessor(); features=FeatureExtractor(); classifier=BaselineIntentClassifier(); confidence=ConfidenceLayer(settings.intent_threshold); agent=AIAgent(MockProvider()); calibrations={}; simulations={}
+sessions=SessionManager(); processor=SignalProcessor(); features=FeatureExtractor(); classifier=BaselineIntentClassifier(); confidence=ConfidenceLayer(settings.intent_threshold); agent=AIAgent(MockProvider()); calibrations={}; simulations={}; simulation_tasks={}
 def simulation_log(session_id:str, message:str):
     run=simulations.get(session_id)
     if run:
@@ -38,10 +38,19 @@ async def start_simulation():
             streamer=MockHardwareStreamer(session.id,url="ws://127.0.0.1:8000",on_log=lambda message:simulation_log(session.id,message))
             await streamer.stream()
             simulations[session.id]["state"]="COMPLETE"
+        except asyncio.CancelledError:
+            simulations[session.id]["state"]="STOPPED"; simulation_log(session.id,"Stream stopped by dashboard")
+            raise
         except Exception as exc:
             simulations[session.id]["state"]="ERROR"; simulation_log(session.id,f"ERROR: {exc}")
-    asyncio.create_task(run())
+    simulation_tasks[session.id]=asyncio.create_task(run())
     return {"session":session,"simulation":simulations[session.id]}
+@app.post("/api/v1/simulations/{session_id}/stop")
+async def stop_simulation(session_id:str):
+    task=simulation_tasks.get(session_id)
+    if not task or task.done(): raise HTTPException(409,"simulation is not running")
+    task.cancel()
+    return {"status":"stopping","session_id":session_id}
 @app.get("/api/v1/simulations/{session_id}")
 def simulation_status(session_id:str):
     run=simulations.get(session_id)

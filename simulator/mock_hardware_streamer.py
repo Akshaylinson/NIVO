@@ -63,7 +63,11 @@ class MockHardwareStreamer:
                     for start in range(0, len(self.data), chunk):
                         await socket.send(json.dumps({"timestamp": time.time(), "channels": self.channels, "data": self.data[start:start + chunk].tolist(), "sampling_rate": settings.sampling_rate, "device": "mock-public-artifact"}))
                         reply = json.loads(await socket.recv())  # consume telemetry / intent output
-                        self.log(f"packet {start // chunk + 1}: {len(self.data[start:start + chunk])} samples → {reply.get('type', 'message')}")
+                        packet_number = start // chunk + 1
+                        self.log(f"packet {packet_number}: {len(self.data[start:start + chunk])} samples → {reply.get('type', 'message')}")
+                        if reply.get("type") == "intent":
+                            event, result = reply["event"], reply.get("result", {})
+                            self.log(f"INTENT ACCEPTED: {event['intent']} ({event['confidence']:.0%}) → action: {result.get('action', 'pending')}")
                         await asyncio.sleep(self.batch_ms / 1000)
             except (OSError, websockets.WebSocketException):
                 if not loop:
