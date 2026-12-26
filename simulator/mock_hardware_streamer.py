@@ -4,12 +4,13 @@ Run after creating a session:
 ``python -m simulator.mock_hardware_streamer --session nivo_xxx --loop``.
 The default artifact is generated only when no local .npy/.json artifact exists.
 """
+
 import argparse
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import websockets
@@ -19,65 +20,157 @@ from backend.app.core.config import settings
 DEFAULT_CHANNELS = ["Fp1", "Fp2", "C3", "C4", "O1", "O2"]
 
 
-def generate_artifact(seconds: float = 20, sampling_rate: int = 250, channels: int = 6) -> np.ndarray:
+def generate_artifact(
+    seconds: float = 20, sampling_rate: int = 250, channels: int = 6
+) -> np.ndarray:
     """Create a deterministic microvolt-like sample-major fallback artifact."""
-    rng = np.random.default_rng(17)
+    rng = np.random.default_rng(42)
     t = np.arange(int(seconds * sampling_rate)) / sampling_rate
-    signal = rng.normal(0, 0.16, (t.size, channels)) + 0.30 * np.sin(2 * np.pi * 10 * t)[:, None]
-    # A short alpha burst makes the fallback useful in wake-cue demos.
-    cue = (t > 5) & (t < 6)
-    signal[cue] += 1.2 * np.sin(2 * np.pi * 10 * t[cue])[:, None]
-    return signal.astype(np.float32)
+    hz = np.select([t < 5, t < 8, t < 12, t < 16], [5, 15, 22, 12], 4)
+    return (
+        3 * np.sin(2 * np.pi * hz * t)[:, None]
+        + rng.normal(0, 0.25, (len(t), channels))
+    ).astype(np.float32)
 
 
 def load_artifact(path: str | None = None) -> tuple[np.ndarray, list[str]]:
     if settings.environment.lower() != "development":
         raise RuntimeError("MockHardwareStreamer is limited to ENVIRONMENT=development")
     root = Path(settings.mock_signal_dir)
-    selected = Path(path) if path else next(iter([*root.glob("*.npy"), *root.glob("*.json")]), None) if root.exists() else None
+    selected = (
+        Path(path)
+        if path
+        else next(iter([*root.glob("*.npy"), *root.glob("*.json")]), None)
+        if root.exists()
+        else None
+    )
+    if not path and (root / "example.npy").exists():
+        selected = root / "example.npy"
+    if path and not selected.is_file():
+        raise FileNotFoundError(path)
     if selected and selected.exists():
-        data = np.load(selected) if selected.suffix == ".npy" else np.asarray(json.loads(selected.read_text())["data"])
-        if data.ndim != 2:
+        data = (
+            np.load(selected)
+            if selected.suffix == ".npy"
+            else np.asarray(json.loads(selected.read_text())["data"])
+        )
+        data = data.astype(float)
+        if (
+            data.ndim != 2
+            or len(data) == 0
+            or not 1 <= data.shape[1] <= len(DEFAULT_CHANNELS)
+            or not np.isfinite(data).all()
+        ):
             raise ValueError("mock artifact must be [time][channel]")
-        return data.astype(float), DEFAULT_CHANNELS[: data.shape[1]]
+        return data, DEFAULT_CHANNELS[: data.shape[1]]
     return generate_artifact(), DEFAULT_CHANNELS
 
 
 class MockHardwareStreamer:
-    def __init__(self, session_id: str, url: str = "ws://localhost:8000", artifact: str | None = None, batch_ms: int = settings.stream_batch_ms, on_log: Callable[[str], None] | None = None):
+    def __init__(
+        self,
+        session_id: str,
+        url: str = "ws://localhost:8000",
+        artifact: str | None = None,
+        batch_ms: int = settings.stream_batch_ms,
+        on_log: Callable[[str], None] | None = None,
+    ):
         self.session_id, self.url, self.batch_ms = session_id, url.rstrip("/"), batch_ms
         self.data, self.channels = load_artifact(artifact)
         self.on_log = on_log
 
     def log(self, message: str) -> None:
-        if self.on_log: self.on_log(message)
+        if self.on_log:
+            self.on_log(message)
 
-    async def stream(self, loop: bool = False) -> None:
+    async def scan(self, detector, run):
+        n = settings.sampling_rate
+        self.log("Local idle · scanning for NIVO")
+        for end in range(n, len(self.data) + 1, n):
+            await asyncio.sleep(1)
+            cue = detector.predict(self.data[end - n : end].T, end / n)
+            run["wake_confidence"] = cue["confidence"]
+            if cue["wake"]:
+                self.log("NIVO detected")
+                self.data = self.data[end:]
+                return True
+        return False
+
+    async def stream(self, loop=False, token="", status=None):
         chunk = max(1, round(settings.sampling_rate * self.batch_ms / 1000))
-        endpoint = f"{self.url}/ws/v1/ingest/{self.session_id}"
-        while True:
-            try:
-                async with websockets.connect(endpoint) as socket:
-                    await socket.recv()  # LISTENING acknowledgement
-                    self.log(f"WebSocket connected: {endpoint}")
-                    for start in range(0, len(self.data), chunk):
-                        await socket.send(json.dumps({"timestamp": time.time(), "channels": self.channels, "data": self.data[start:start + chunk].tolist(), "sampling_rate": settings.sampling_rate, "device": "mock-public-artifact"}))
-                        reply = json.loads(await socket.recv())  # consume telemetry / intent output
-                        packet_number = start // chunk + 1
-                        self.log(f"packet {packet_number}: {len(self.data[start:start + chunk])} samples → {reply.get('type', 'message')}")
-                        if reply.get("type") == "intent":
-                            event, result = reply["event"], reply.get("result", {})
-                            self.log(f"INTENT ACCEPTED: {event['intent']} ({event['confidence']:.0%}) → action: {result.get('action', 'pending')}")
-                        await asyncio.sleep(self.batch_ms / 1000)
-            except (OSError, websockets.WebSocketException):
+
+        async def packets():
+            while True:
+                for start in range(0, len(self.data), chunk):
+                    yield {
+                        "timestamp": time.time(),
+                        "channels": self.channels,
+                        "data": self.data[start : start + chunk].tolist(),
+                        "sampling_rate": settings.sampling_rate,
+                        "device": "mock-public-artifact",
+                    }
+                    await asyncio.sleep(self.batch_ms / 1000)
                 if not loop:
-                    raise
-                self.log("WebSocket disconnected; retrying in 1 second")
-                await asyncio.sleep(1)
-                continue
-            if not loop:
-                self.log("Artifact stream completed")
-                return
+                    return
+
+        return await transmit(
+            self.url, self.session_id, token, packets(), self.log, status
+        )
+
+
+async def transmit(url, session_id, token, packets, log=print, status=None):
+    endpoint = f"{url}/ws/v1/ingest/{session_id}"
+    iterator = aiter(packets)
+    pending = await anext(iterator, None)
+    failures = 0
+    seq = 0
+    reply = None
+    while True:
+        try:
+            async with websockets.connect(
+                endpoint,
+                additional_headers={"Authorization": "Bearer " + token},
+                open_timeout=3,
+                close_timeout=1,
+            ) as socket:
+                ack = json.loads(await socket.recv())
+                if status is not None:
+                    status.update(connected=True, state="STREAMING")
+                log("WebSocket connected")
+                seq = max(seq, ack.get("next", 0))
+                if (
+                    pending is not None
+                    and pending.get("seq", -1) >= 0
+                    and pending["seq"] < seq
+                ):
+                    pending = await anext(iterator, None)
+                while pending is not None:
+                    pending["seq"] = seq
+                    await socket.send(json.dumps(pending))
+                    reply = json.loads(await asyncio.wait_for(socket.recv(), 40))
+                    if reply["type"] == "error":
+                        raise ValueError(reply["message"])
+                    if reply["type"] == "intent":
+                        log(
+                            reply["event"]["intent"] + " · " + reply["result"]["action"]
+                        )
+                    failures = 0
+                    seq += 1
+                    pending = await anext(iterator, None)
+                await socket.send('{"type":"end"}')
+                await socket.recv()
+                return reply
+        except (OSError, websockets.WebSocketException):
+            failures += 1
+            if failures > 3:
+                raise
+            if status is not None:
+                status.update(connected=False, state="RECONNECTING")
+            log("Connection lost · reconnecting")
+            await asyncio.sleep(0.25 * 2**failures)
+        finally:
+            if status is not None:
+                status["connected"] = False
 
 
 def main() -> None:
@@ -86,8 +179,17 @@ def main() -> None:
     parser.add_argument("--url", default="ws://localhost:8000")
     parser.add_argument("--artifact")
     parser.add_argument("--loop", action="store_true")
+    import os
+
+    parser.add_argument("--token", default=os.getenv("NIVO_TOKEN"))
     args = parser.parse_args()
-    asyncio.run(MockHardwareStreamer(args.session, args.url, args.artifact).stream(args.loop))
+    if not args.token:
+        parser.error("Set NIVO_TOKEN or supply --token")
+    asyncio.run(
+        MockHardwareStreamer(args.session, args.url, args.artifact).stream(
+            args.loop, args.token or ""
+        )
+    )
 
 
 if __name__ == "__main__":

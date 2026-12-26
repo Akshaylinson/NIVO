@@ -4,7 +4,7 @@ import os
 @dataclass(frozen=True)
 class Settings:
     sampling_rate: int = 250
-    channels: int = 4
+    channels: int = 6
     window_seconds: float = 1.0
     wake_threshold: float = float(os.getenv("NIVO_WAKE_THRESHOLD", "0.82"))
     intent_threshold: float = float(os.getenv("NIVO_INTENT_THRESHOLD", "0.78"))

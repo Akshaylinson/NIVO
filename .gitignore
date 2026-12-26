@@ -6,3 +6,8 @@ __pycache__/
 frontend/node_modules/
 frontend/dist/
 *.sqlite3
+
+*.db*
+.nivo-data/
+.ruff_cache/
+frontend/.vite-local/

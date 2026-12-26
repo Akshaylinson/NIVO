@@ -1,13 +1,44 @@
 services:
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: nivo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-nivo}
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nivo"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
   api:
     build: ./backend
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      NIVO_DATABASE_URL: ${NIVO_DATABASE_URL:-postgresql+psycopg://nivo:${POSTGRES_PASSWORD:-local-nivo}@database/nivo}
+      NIVO_AI_PROVIDER: ${NIVO_AI_PROVIDER:-mock}
+      NIVO_OLLAMA_URL: ${NIVO_OLLAMA_URL:-http://host.docker.internal:11434}
+      NIVO_OLLAMA_MODEL: ${NIVO_OLLAMA_MODEL:-llama3.2}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      NIVO_INTENT_THRESHOLD: ${NIVO_INTENT_THRESHOLD:-0.78}
+      NIVO_WAKE_THRESHOLD: ${NIVO_WAKE_THRESHOLD:-0.82}
+      NIVO_STREAM_BATCH_MS: ${NIVO_STREAM_BATCH_MS:-100}
+    extra_hosts: ["host.docker.internal:host-gateway"]
     command: uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
     working_dir: /workspace
     volumes: ["./:/workspace"]
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
   dashboard:
     image: node:22-alpine
     working_dir: /workspace/frontend
-    volumes: ["./:/workspace"]
-    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
-    ports: ["5173:5173"]
+    volumes:
+      - ./frontend:/workspace/frontend
+      - node-modules:/workspace/frontend/node_modules
+      - vite-cache:/workspace/frontend/.vite-local
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    ports: ["127.0.0.1:5173:5173"]
+volumes:
+  postgres-data:
+  node-modules:
+  vite-cache:
